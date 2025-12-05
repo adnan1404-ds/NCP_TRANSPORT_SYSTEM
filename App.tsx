@@ -1,6 +1,5 @@
 
-
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import { SCHEMA, DEMO_DATA } from './constants';
 import { Database, GenericRecord, DB_KEYS } from './types';
 import DashboardView from './components/DashboardView';
@@ -29,6 +28,10 @@ import * as XLSX from 'xlsx';
 import { jsPDF } from 'jspdf';
 import autoTable from 'jspdf-autotable';
 
+// API URL - Change this if your server IP is different
+const API_URL = 'http://localhost:3001/api';
+const LOCAL_STORAGE_KEY = 'ncp_transport_db';
+
 function App() {
     const [db, setDb] = useState<Database>(DEMO_DATA);
     const [currentSection, setCurrentSection] = useState<string>('dashboard');
@@ -36,33 +39,104 @@ function App() {
     const [modalOpen, setModalOpen] = useState(false);
     const [editIndex, setEditIndex] = useState(-1);
     const [currentDate, setCurrentDate] = useState("");
+    const [serverStatus, setServerStatus] = useState<'online' | 'offline'>('offline');
 
     // Initialize DB
     useEffect(() => {
-        const loadedDb: Partial<Database> = {};
-        let hasData = false;
-        DB_KEYS.forEach(key => {
-            const stored = localStorage.getItem(`ncp_${key}`);
-            if (stored) {
-                loadedDb[key] = JSON.parse(stored);
-                hasData = true;
-            } else {
-                loadedDb[key] = DEMO_DATA[key] || [];
+        const loadData = async () => {
+            let loadedDb: Database = { ...DEMO_DATA };
+            
+            // 1. Try Loading from LocalStorage first (Fastest/Offline support)
+            const localData = localStorage.getItem(LOCAL_STORAGE_KEY);
+            if (localData) {
+                try {
+                    const parsed = JSON.parse(localData);
+                    loadedDb = { ...loadedDb, ...parsed };
+                } catch (e) {
+                    console.error("Local storage data corrupted, resetting.");
+                }
             }
-        });
-        if (hasData) {
-            setDb(loadedDb as Database);
-        }
+
+            // 2. Try Syncing with Server
+            try {
+                const res = await fetch(`${API_URL}/db`);
+                if (res.ok) {
+                    const serverData = await res.json();
+                    // Server is authoritative
+                    loadedDb = { ...loadedDb, ...serverData };
+                    setServerStatus('online');
+                    // Update local storage with fresh server data
+                    localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(loadedDb));
+                } else {
+                    setServerStatus('offline');
+                }
+            } catch (error) {
+                console.log("Server unreachable, running in offline mode.");
+                setServerStatus('offline');
+            }
+
+            // Ensure all schema keys exist
+            const finalDb: any = { ...DEMO_DATA };
+            DB_KEYS.forEach(key => {
+                if (loadedDb[key]) {
+                    finalDb[key] = loadedDb[key];
+                }
+            });
+            
+            setDb(finalDb);
+        };
+
+        loadData();
         setCurrentDate(new Date().toLocaleDateString('en-US', { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' }));
     }, []);
 
-    const saveDb = (newDb: Database) => {
-        setDb(newDb);
-        DB_KEYS.forEach(key => {
-            if (newDb[key]) {
-                localStorage.setItem(`ncp_${key}`, JSON.stringify(newDb[key]));
+    // Universal Save Function
+    const persistData = useCallback(async (newDb: Database, sectionToSync?: string) => {
+        // 1. Save to LocalStorage (Always works)
+        localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(newDb));
+
+        // 2. Sync to Server (If online)
+        try {
+            if (sectionToSync) {
+                // Optimized: Save only changed section
+                await fetch(`${API_URL}/save/${sectionToSync}`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(newDb[sectionToSync])
+                });
+            } else {
+                // Full Sync (rarely used)
+                // For simplicity in this app, we mostly sync by section
             }
-        });
+            setServerStatus('online');
+        } catch (error) {
+            setServerStatus('offline');
+            console.warn("Could not sync to server. Data saved locally.");
+        }
+    }, []);
+
+    // Wrapper for components updating state
+    const handleUpdateDb = (newDb: Database) => {
+        setDb(newDb);
+        
+        // Determine which section changed for API optimization
+        // Dashboard modifies pol_prices, Routes view modifies multiple
+        let section = currentSection;
+        if (currentSection === 'dashboard') section = 'pol_prices';
+        
+        // For multi-section updates (like Routes), we might need to fire multiple calls
+        // But 'persistData' logic here is simplified.
+        if (currentSection === 'routes') {
+             persistData(newDb, 'routes');
+             persistData(newDb, 'route_passengers');
+        } else {
+             if (SCHEMA[section] || section === 'pol_prices') {
+                 persistData(newDb, section);
+             } else {
+                 // Fallback save everything to local, skip server individual sync
+                 persistData(newDb); 
+             }
+        }
     };
 
     const handleSaveRecord = (formData: GenericRecord) => {
@@ -70,18 +144,17 @@ function App() {
         
         // Auto Serial Number Logic
         if (SCHEMA[currentSection]?.fields.some(f => f.name === 'sr')) {
-            if (!formData.sr || formData.sr === '0') {
+            if (!formData.sr || formData.sr === '0' || formData.sr === 0) {
                  const maxSr = updatedList.reduce((max, item) => Math.max(max, Number(item.sr) || 0), 0);
                  formData.sr = maxSr + 1;
             }
         }
 
-        // Auto calculations based on schema logic from original
+        // Auto calculations
         if (formData.hours && formData.rate) {
             formData.amount = Number(formData.hours) * Number(formData.rate);
         }
 
-        // Logic for Job Orders: Auto-populate Day
         if (currentSection === 'job_orders' && formData.date) {
             const d = new Date(formData.date as string);
             const days = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
@@ -90,7 +163,6 @@ function App() {
             }
         }
 
-        // Logic for Daily Reports: Calculate KMs and Liters
         if (currentSection === 'daily_reports') {
             const mOut = parseFloat(formData.meter_out as string) || 0;
             const mIn = parseFloat(formData.meter_in as string) || 0;
@@ -111,21 +183,27 @@ function App() {
         if (editIndex === -1) updatedList.push(formData);
         else updatedList[editIndex] = formData;
 
-        saveDb({ ...db, [currentSection]: updatedList });
+        const newDb = { ...db, [currentSection]: updatedList };
+        setDb(newDb);
+        persistData(newDb, currentSection);
         setModalOpen(false);
     };
 
     const handleRowUpdate = (index: number, updatedRow: GenericRecord) => {
         const list = [...db[currentSection]];
         list[index] = updatedRow;
-        saveDb({ ...db, [currentSection]: list });
+        const newDb = { ...db, [currentSection]: list };
+        setDb(newDb);
+        persistData(newDb, currentSection);
     };
 
     const handleDelete = (index: number) => {
         if (window.confirm('Are you sure you want to delete this record?')) {
             const updatedList = [...db[currentSection]];
             updatedList.splice(index, 1);
-            saveDb({ ...db, [currentSection]: updatedList });
+            const newDb = { ...db, [currentSection]: updatedList };
+            setDb(newDb);
+            persistData(newDb, currentSection);
         }
     };
 
@@ -201,14 +279,30 @@ function App() {
         const file = e.target.files?.[0];
         if (!file) return;
         const reader = new FileReader();
-        reader.onload = (evt) => {
+        reader.onload = async (evt) => {
             try {
                 const loaded = JSON.parse(evt.target?.result as string);
-                setDb(loaded);
-                DB_KEYS.forEach(key => {
-                     if (loaded[key]) localStorage.setItem(`ncp_${key}`, JSON.stringify(loaded[key]));
-                });
-                alert("Data restored successfully!");
+                const finalDb = { ...db, ...loaded };
+                setDb(finalDb);
+                
+                // Restore to local storage
+                localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(finalDb));
+
+                // Attempt restore to server if online
+                if (serverStatus === 'online') {
+                    for (const key of DB_KEYS) {
+                        if (loaded[key]) {
+                            await fetch(`${API_URL}/save/${key}`, {
+                                method: 'POST',
+                                headers: { 'Content-Type': 'application/json' },
+                                body: JSON.stringify(loaded[key])
+                            });
+                        }
+                    }
+                    alert("Data restored to Server & Local Storage!");
+                } else {
+                    alert("Data restored locally. Connect to server to sync.");
+                }
             } catch (err) { alert("Invalid Backup File"); }
         };
         reader.readAsText(file);
@@ -216,26 +310,26 @@ function App() {
 
     const renderContent = () => {
         switch (currentSection) {
-            case 'dashboard': return <DashboardView db={db} onUpdate={saveDb} />;
-            case 'attendance': return <AttendanceView db={db} onUpdate={saveDb} />;
+            case 'dashboard': return <DashboardView db={db} onUpdate={handleUpdateDb} />;
+            case 'attendance': return <AttendanceView db={db} onUpdate={handleUpdateDb} />;
             case 'daily_reports': return <DailyReportsView db={db} onAdd={openAddModal} onEdit={openEditModal} onDelete={handleDelete} />;
             case 'reporting_summary': return <ReportingSummaryView db={db} />;
             case 'reporting_summary_detail': return <ReportingSummaryDetailView db={db} />;
             case 'overtime': return <OvertimeView db={db} onAdd={openAddModal} />;
             case 'log_book': return <LogBookView db={db} onAdd={openAddModal} />;
-            case 'pol_state': return <PolStateView db={db} onAdd={openAddModal} onUpdate={saveDb} />;
-            case 'budget': return <BudgetView db={db} onAdd={openAddModal} onUpdate={saveDb} />;
-            case 'pol_rs': return <PolRsView db={db} onAdd={openAddModal} onUpdate={saveDb} onDelete={handleDelete} />;
-            case 'pol_exp_rs': return <PolExpRsView db={db} onAdd={openAddModal} onUpdate={saveDb} onDelete={handleDelete} />;
-            case 'pol_monthly': return <PolMonthlyView db={db} onAdd={openAddModal} onUpdate={saveDb} />;
-            case 'pol_utilized': return <PolUtilizedView db={db} onAdd={openAddModal} onUpdate={saveDb} onDelete={handleDelete} />;
+            case 'pol_state': return <PolStateView db={db} onAdd={openAddModal} onUpdate={handleUpdateDb} />;
+            case 'budget': return <BudgetView db={db} onAdd={openAddModal} onUpdate={handleUpdateDb} />;
+            case 'pol_rs': return <PolRsView db={db} onAdd={openAddModal} onUpdate={handleUpdateDb} onDelete={handleDelete} />;
+            case 'pol_exp_rs': return <PolExpRsView db={db} onAdd={openAddModal} onUpdate={handleUpdateDb} onDelete={handleDelete} />;
+            case 'pol_monthly': return <PolMonthlyView db={db} onAdd={openAddModal} onUpdate={handleUpdateDb} />;
+            case 'pol_utilized': return <PolUtilizedView db={db} onAdd={openAddModal} onUpdate={handleUpdateDb} onDelete={handleDelete} />;
             case 'pol_report': return <PolReportView db={db} onAdd={openAddModal} onEdit={openEditModal} />;
-            case 'routes': return <RoutesView db={db} onUpdate={saveDb} />;
-            case 'school_duty': return <SchoolDutyView db={db} onUpdate={saveDb} />;
+            case 'routes': return <RoutesView db={db} onUpdate={handleUpdateDb} />;
+            case 'school_duty': return <SchoolDutyView db={db} onUpdate={handleUpdateDb} />;
             case 'pol_prices': return <PolPricesView db={db} onAdd={openAddModal} onEdit={openEditModal} onDelete={handleDelete} />;
             case 'job_orders': return <JobOrdersView db={db} onAdd={openAddModal} onEdit={openEditModal} onDelete={handleDelete} />;
             case 'spd_reporting': return <SpdReportingView db={db} onAdd={openAddModal} onEdit={openEditModal} onDelete={handleDelete} />;
-            case 'pol_soi_ent': return <PolSoiEntView db={db} onUpdate={saveDb} />;
+            case 'pol_soi_ent': return <PolSoiEntView db={db} onUpdate={handleUpdateDb} />;
             default:
                 if (SCHEMA[currentSection]) {
                     return <GenericTable 
@@ -252,7 +346,6 @@ function App() {
         }
     };
 
-    // Sidebar: Light Theme with Blue accents
     const navItemClass = (section: string) => 
         `flex items-center px-4 py-2.5 transition rounded-lg mb-1 cursor-pointer text-sm font-medium ${currentSection === section ? 'bg-blue-50 text-blue-600 shadow-sm' : 'text-slate-500 hover:bg-slate-50 hover:text-blue-600'}`;
 
@@ -334,7 +427,10 @@ function App() {
                             <small className="text-slate-400 font-medium text-xs">{currentDate}</small>
                         </div>
                     </div>
-                    <div className="flex gap-2 no-print">
+                    <div className="flex gap-2 items-center no-print">
+                        <span className={`text-xs font-bold px-2 py-1 rounded border ${serverStatus === 'online' ? 'bg-green-50 text-green-600 border-green-200' : 'bg-gray-100 text-gray-500 border-gray-200'}`}>
+                            {serverStatus === 'online' ? '● Online' : '○ Offline Mode'}
+                        </span>
                         <button className="px-3 py-2 bg-white border border-slate-200 text-slate-600 rounded-lg hover:bg-slate-50 transition text-sm font-medium shadow-sm" onClick={() => window.print()}>
                             <i className="fas fa-print me-2 text-slate-400"></i> Print
                         </button>
